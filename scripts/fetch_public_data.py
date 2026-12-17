@@ -2,10 +2,13 @@
 
 import argparse
 import datetime as dt
+import http.client
 import json
 import os
 from pathlib import Path
 import re
+import ssl
+import socket
 import sys
 import time
 import urllib.error
@@ -23,6 +26,8 @@ SOURCE = {
 OPERATIONS = {"holidays": "getRestDeInfo", "anniversaries": "getAnniversaryInfo"}
 MAX_BYTES = 2 * 1024 * 1024
 MAX_RECORDS = 2000
+RETRY_DELAYS = (2, 5, 12)
+RETRYABLE_HTTP = (429, 500, 502, 503, 504)
 
 
 class CollectionError(Exception):
@@ -48,6 +53,22 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
+def transport_failure(error):
+    # Only return fixed labels, never a URL or an exception message.
+    reason = error.reason if isinstance(error, urllib.error.URLError) else error
+    if isinstance(reason, ssl.SSLCertVerificationError):
+        return "TLS certificate verification error", False
+    if isinstance(reason, TimeoutError):
+        return "timeout", True
+    if isinstance(reason, socket.gaierror):
+        return "DNS lookup error", True
+    if isinstance(reason, (ConnectionError, http.client.RemoteDisconnected)):
+        return "connection interrupted", True
+    if isinstance(reason, http.client.IncompleteRead):
+        return "incomplete HTTP response", True
+    return "network I/O error", True
+
+
 def request_xml(operation, year, page, key, opener=None, sleep=time.sleep):
     opener = opener or urllib.request.build_opener(NoRedirect())
     query = urllib.parse.urlencode({
@@ -57,7 +78,8 @@ def request_xml(operation, year, page, key, opener=None, sleep=time.sleep):
         f"{ENDPOINT}/{operation}?{query}",
         headers={"Accept": "application/xml", "User-Agent": "holidays-kr-public-data/1"},
     )
-    for attempt in range(3):
+    max_attempts = len(RETRY_DELAYS) + 1
+    for attempt in range(1, max_attempts + 1):
         try:
             with opener.open(request, timeout=30) as response:
                 if response.status != 200:
@@ -69,12 +91,24 @@ def request_xml(operation, year, page, key, opener=None, sleep=time.sleep):
         except urllib.error.HTTPError as error:
             status = error.code
             error.close()
-            if status not in (429, 500, 502, 503, 504) or attempt == 2:
+            if status not in RETRYABLE_HTTP:
                 raise CollectionError(f"{operation}/{year}: HTTP {status}") from None
-        except (urllib.error.URLError, TimeoutError, OSError):
-            if attempt == 2:
-                raise CollectionError(f"{operation}/{year}: connection failed after 3 attempts") from None
-        sleep(2 ** attempt)
+            category = f"HTTP {status}"
+        except (OSError, http.client.IncompleteRead) as error:
+            category, retryable = transport_failure(error)
+            if not retryable:
+                raise CollectionError(f"{operation}/{year}: {category}") from None
+        if attempt == max_attempts:
+            raise CollectionError(
+                f"{operation}/{year}: {category} after {max_attempts} attempts"
+            ) from None
+        delay = RETRY_DELAYS[attempt - 1]
+        print(
+            f"{operation}/{year} page {page}: {category}; "
+            f"retrying in {delay}s ({attempt}/{max_attempts})",
+            file=sys.stderr,
+        )
+        sleep(delay)
     raise CollectionError("Request failed")
 
 

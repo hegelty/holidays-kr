@@ -1,4 +1,6 @@
 import io
+import http.client
+import ssl
 import json
 from pathlib import Path
 import tempfile
@@ -53,12 +55,50 @@ class PublicDataTests(unittest.TestCase):
 
         result = request_xml("getRestDeInfo", 2026, 1, "a+b/c=", Opener(), delays.append)
         self.assertEqual(result, response([item()]))
-        self.assertEqual(delays, [1, 2])
+        self.assertEqual(delays, [2, 5])
         url = urllib.parse.urlparse(urls[-1])
         self.assertEqual(url.scheme, "https")
         self.assertEqual(url.hostname, "apis.data.go.kr")
         self.assertEqual(urllib.parse.parse_qs(url.query)["ServiceKey"], ["a+b/c="])
         self.assertIsNone(NoRedirect().redirect_request(None, None, 302, "", {}, "https://other.invalid"))
+
+    def test_transient_network_failures_recover_after_third_attempt(self):
+        delays, calls = [], []
+
+        class Reply(io.BytesIO):
+            status = 200
+
+        class Opener:
+            def open(self, request, timeout):
+                calls.append(timeout)
+                if len(calls) == 1:
+                    raise urllib.error.URLError(ConnectionResetError("private-key"))
+                if len(calls) == 2:
+                    raise TimeoutError("private-key")
+                if len(calls) == 3:
+                    raise http.client.IncompleteRead(b"private-key", 20)
+                return Reply(response([item()]))
+
+        with patch("sys.stderr", new_callable=io.StringIO) as err:
+            result = request_xml("getAnniversaryInfo", 2022, 1, "private-key", Opener(), delays.append)
+        self.assertEqual(result, response([item()]))
+        self.assertEqual(len(calls), 4)
+        self.assertEqual(delays, [2, 5, 12])
+        for label in ("connection interrupted", "timeout", "incomplete HTTP response"):
+            self.assertIn(label, err.getvalue())
+        self.assertNotIn("private-key", err.getvalue())
+
+    def test_tls_certificate_failure_fails_closed_without_retry(self):
+        delays = []
+
+        class Opener:
+            def open(self, request, timeout):
+                raise urllib.error.URLError(ssl.SSLCertVerificationError("private-key"))
+
+        with self.assertRaisesRegex(CollectionError, "TLS certificate verification error") as caught:
+            request_xml("getAnniversaryInfo", 2022, 1, "private-key", Opener(), delays.append)
+        self.assertEqual(delays, [])
+        self.assertNotIn("private-key", str(caught.exception))
 
     def test_request_errors_do_not_expose_key(self):
         for status in (401, 429, 503):
